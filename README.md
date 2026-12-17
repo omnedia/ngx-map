@@ -105,7 +105,7 @@ Use the component in your template:
 
 ### **1. Default – Worker-based generation (automatic)**
 
-The library automatically uses a Web Worker to offload the heavy dotted-map computation to a background thread.
+The library uses a Web Worker for map generation when available. If the application cannot load the worker, the component loads dotted-map on demand and renders on the main thread.
 No extra setup required.
 
 ### **2. Precomputed Map (fastest)**

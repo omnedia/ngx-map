@@ -100,6 +100,8 @@ export class NgxMapComponent implements AfterViewInit, OnDestroy {
   private hasInitializedObserver = false;
   isInView = signal(false);
   private debounceTimer?: number;
+  private worker?: Worker;
+  private generation = 0;
 
   constructor(
     @Inject(PLATFORM_ID) private platformId: object,
@@ -126,6 +128,9 @@ export class NgxMapComponent implements AfterViewInit, OnDestroy {
 
   ngOnDestroy(): void {
     this.intersectionObserver?.disconnect();
+    clearTimeout(this.debounceTimer);
+    this.worker?.terminate();
+    this.generation++;
   }
 
   projectPoint(lat: number, lng: number) {
@@ -158,10 +163,15 @@ export class NgxMapComponent implements AfterViewInit, OnDestroy {
   }
 
   private async generateSvgMapDebounced() {
+    if (!isPlatformBrowser(this.platformId)) return;
+    const generation = ++this.generation;
     clearTimeout(this.debounceTimer);
+    this.worker?.terminate();
+    this.worker = undefined;
 
     if (this.precomputedMap) {
       const DottedMap = (await import('./dotted-map-wrapper')).default;
+      if (generation !== this.generation) return;
       const mapConfig = {
         map:
           typeof this.precomputedMap === 'string'
@@ -182,26 +192,43 @@ export class NgxMapComponent implements AfterViewInit, OnDestroy {
       return;
     }
 
-    this.debounceTimer = window.setTimeout(() => this.generateSvgMap(), 250);
+    this.debounceTimer = window.setTimeout(() => this.generateSvgMap(generation), 250);
   }
 
-  private generateSvgMap() {
-    if (typeof Worker === 'undefined') return; // fallback for SSR
-
-    const worker = new Worker(new URL('./map-generator.worker', import.meta.url), {type: 'module'});
-    worker.postMessage({
-      options: {
-        radius: this.mapDotsRadius,
-        color: this.mapColor,
-        shape: this.mapDotsShape,
-        backgroundColor: this.backgroundColor,
-      },
-    });
-
-    worker.onmessage = ({data}) => {
-      this.svgMap.set(this.sanitizer.bypassSecurityTrustHtml(data));
-      worker.terminate();
+  private generateSvgMap(generation: number) {
+    const options = {
+      radius: this.mapDotsRadius,
+      color: this.mapColor,
+      shape: this.mapDotsShape,
+      backgroundColor: this.backgroundColor,
     };
+    // Application builders can leave worker URLs in published libraries unresolved.
+    const renderLocally = async () => {
+      const {default: imported} = await import('dotted-map');
+      if (generation !== this.generation) return;
+      const DottedMap = (imported as any).default || imported;
+      const map = new DottedMap({height: 100, grid: 'diagonal'});
+      this.svgMap.set(this.sanitizer.bypassSecurityTrustHtml(map.getSVG(options)));
+    };
+    if (typeof Worker === 'undefined') return void renderLocally();
+
+    try {
+      const worker = new Worker(new URL('./map-generator.worker', import.meta.url), {type: 'module'});
+      this.worker = worker;
+      worker.onmessage = ({data}) => {
+        worker.terminate();
+        if (generation === this.generation) this.svgMap.set(this.sanitizer.bypassSecurityTrustHtml(data));
+      };
+      worker.onerror = event => {
+        event.preventDefault();
+        worker.terminate();
+        void renderLocally();
+      };
+      worker.postMessage({options});
+    } catch {
+      this.worker?.terminate();
+      void renderLocally();
+    }
   }
 
   private triggerAnimations(): void {
